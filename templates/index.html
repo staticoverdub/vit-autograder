@@ -140,6 +140,9 @@
                     <button onclick="showSection('dashboard')" id="nav-dashboard" class="nav-item w-full text-left px-4 py-3 rounded-xl flex items-center gap-3 text-gray-400 hover:text-white">
                         <span class="text-xl">📊</span> <span class="font-medium">Student Dashboard</span>
                     </button>
+                    <button onclick="showSection('groups')" id="nav-groups" class="nav-item w-full text-left px-4 py-3 rounded-xl flex items-center gap-3 text-gray-400 hover:text-white">
+                        <span class="text-xl">👥</span> <span class="font-medium">Group Maker</span>
+                    </button>
                 </div>
             </nav>
             
@@ -597,6 +600,59 @@
                         </div>
                     </div>
                 </section>
+
+                <!-- Group Maker Section -->
+                <section id="section-groups" class="hidden fade-in">
+                    <div class="max-w-6xl mx-auto">
+                        <div class="flex items-center justify-between mb-6">
+                            <h2 class="text-2xl font-bold flex items-center gap-3"><span>👥</span> Group Maker</h2>
+                        </div>
+
+                        <div class="glass-card rounded-2xl p-6 mb-6">
+                            <label class="block text-sm font-medium mb-2 text-gray-400">Select Course</label>
+                            <select id="groups-course-select" class="w-full bg-black/30 border border-white/10 rounded-xl p-4 text-white focus:outline-none mb-4">
+                                <option value="">Select a course...</option>
+                            </select>
+                            <button onclick="generateGroups()" class="btn-primary text-white px-6 py-3 rounded-xl font-medium">Generate Groups</button>
+                        </div>
+
+                        <!-- Summary stats -->
+                        <div id="groups-summary" class="hidden grid grid-cols-3 gap-4 mb-6">
+                            <div class="glass-card rounded-xl p-5 text-center border-t-2 border-green-500">
+                                <div class="text-3xl font-bold text-green-400" id="groups-live-count">0</div>
+                                <div class="text-sm text-gray-400">Live Students</div>
+                            </div>
+                            <div class="glass-card rounded-xl p-5 text-center border-t-2 border-indigo-500">
+                                <div class="text-3xl font-bold text-indigo-400" id="groups-async-count">0</div>
+                                <div class="text-sm text-gray-400">Async Students</div>
+                            </div>
+                            <div class="glass-card rounded-xl p-5 text-center border-t-2 border-gray-500">
+                                <div class="text-3xl font-bold text-gray-400" id="groups-inactive-count">0</div>
+                                <div class="text-sm text-gray-400">Inactive (excluded)</div>
+                            </div>
+                        </div>
+
+                        <!-- Unassigned pool -->
+                        <div id="groups-unassigned" class="hidden mb-6">
+                            <div class="glass-card rounded-2xl p-4 border border-yellow-500/20">
+                                <h3 class="text-sm font-bold text-yellow-400 mb-3">Unassigned Students</h3>
+                                <div id="groups-unassigned-list" class="flex flex-wrap gap-2"></div>
+                            </div>
+                        </div>
+
+                        <!-- Groups output -->
+                        <div id="groups-output" class="hidden grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <div>
+                                <h3 class="text-lg font-bold text-green-400 mb-4">Live Groups</h3>
+                                <div id="groups-live-list" class="space-y-4"></div>
+                            </div>
+                            <div>
+                                <h3 class="text-lg font-bold text-indigo-400 mb-4">Async Groups</h3>
+                                <div id="groups-async-list" class="space-y-4"></div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
             </div>
         </main>
     </div>
@@ -736,6 +792,7 @@
                 if (navEl) navEl.classList.add('active', 'text-white');
                 if (section === 'browse') loadCourses();
                 if (section === 'dashboard') populateDashboardCourses();
+                if (section === 'groups') populateGroupsCourses();
                 if (section === 'submit') updatePendingGradesList();
             } catch(e) { console.error('showSection error:', e); }
         }
@@ -1173,6 +1230,109 @@
             } catch(e) {}
         }
         
+        // ============== GROUP MAKER ==============
+        let groupsState = { live_groups: [], async_groups: [], unassigned: [] };
+
+        async function populateGroupsCourses() {
+            try {
+                const res = await fetch('/api/courses');
+                const courses = await res.json();
+                document.getElementById('groups-course-select').innerHTML = '<option value="">Select a course...</option>' + courses.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+            } catch(e) {}
+        }
+
+        async function generateGroups() {
+            const courseId = document.getElementById('groups-course-select').value;
+            if (!courseId) { showToast('Select a course first', 'warning'); return; }
+            showLoading('Generating groups...');
+            try {
+                const res = await fetch(`/api/courses/${courseId}/groups`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({})
+                });
+                const data = await res.json();
+                hideLoading();
+                if (data.error) { showToast('Error: ' + data.error, 'error'); return; }
+                document.getElementById('groups-live-count').textContent = data.live_count;
+                document.getElementById('groups-async-count').textContent = data.async_count;
+                document.getElementById('groups-inactive-count').textContent = data.inactive_count;
+                document.getElementById('groups-summary').classList.remove('hidden');
+                groupsState = { live_groups: data.live_groups, async_groups: data.async_groups, unassigned: (data.inactive_students || []) };
+                renderGroupsUI();
+                showToast('Groups generated!', 'success');
+            } catch(e) { hideLoading(); showToast('Error: ' + e.message, 'error'); }
+        }
+
+        function removeFromGroup(pool, groupIdx, memberIdx) {
+            const group = groupsState[pool][groupIdx];
+            const member = group.members.splice(memberIdx, 1)[0];
+            groupsState.unassigned.push({ ...member, fromPool: pool });
+            if (group.members.length === 0) groupsState[pool].splice(groupIdx, 1);
+            else group.avg = +(group.members.reduce((s, m) => s + m.avg, 0) / group.members.length).toFixed(1);
+            renderGroupsUI();
+        }
+
+        function addToGroup(pool, groupIdx, unassignedIdx) {
+            const member = groupsState.unassigned.splice(unassignedIdx, 1)[0];
+            const group = groupsState[pool][groupIdx];
+            group.members.push(member);
+            group.avg = +(group.members.reduce((s, m) => s + m.avg, 0) / group.members.length).toFixed(1);
+            renderGroupsUI();
+        }
+
+        function renderGroupsUI() {
+            function buildCards(groups, pool, container) {
+                const el = document.getElementById(container);
+                if (!groups.length) { el.innerHTML = '<p class="text-gray-500 text-sm">No groups.</p>'; return; }
+                el.innerHTML = groups.map((g, gi) => `
+                    <div class="glass-card rounded-xl p-4">
+                        <div class="flex items-center justify-between mb-3">
+                            <span class="font-bold text-white">Group ${gi + 1}</span>
+                            <span class="text-xs px-2 py-1 rounded-lg bg-white/10 text-gray-300">avg ${g.avg}%</span>
+                        </div>
+                        <div class="space-y-1">
+                            ${g.members.map((m, mi) => `
+                                <div class="flex justify-between items-center text-sm group/row">
+                                    <span class="text-gray-300">${escapeHtml(m.name)}</span>
+                                    <div class="flex items-center gap-2">
+                                        <span class="text-gray-500">${m.avg}%</span>
+                                        <button onclick="removeFromGroup('${pool}',${gi},${mi})" class="opacity-0 group-hover/row:opacity-100 text-red-400 hover:text-red-300 text-xs px-1" title="Remove">✕</button>
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                        ${groupsState.unassigned.length ? `
+                            <div class="mt-3 pt-2 border-t border-white/5">
+                                <select onchange="if(this.value!=='')addToGroup('${pool}',${gi},parseInt(this.value))" class="w-full bg-black/30 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-gray-400 focus:outline-none">
+                                    <option value="">+ Add student...</option>
+                                    ${groupsState.unassigned.map((u, ui) => `<option value="${ui}">${escapeHtml(u.name)} (${u.avg}%)</option>`).join('')}
+                                </select>
+                            </div>
+                        ` : ''}
+                    </div>
+                `).join('');
+            }
+
+            buildCards(groupsState.live_groups, 'live_groups', 'groups-live-list');
+            buildCards(groupsState.async_groups, 'async_groups', 'groups-async-list');
+            document.getElementById('groups-output').classList.remove('hidden');
+
+            // Unassigned pool
+            const unEl = document.getElementById('groups-unassigned');
+            const unList = document.getElementById('groups-unassigned-list');
+            if (groupsState.unassigned.length) {
+                unEl.classList.remove('hidden');
+                unList.innerHTML = groupsState.unassigned.map((u, i) => `
+                    <span class="inline-flex items-center gap-1 bg-yellow-500/10 border border-yellow-500/20 rounded-lg px-3 py-1.5 text-sm text-yellow-300">
+                        ${escapeHtml(u.name)} <span class="text-yellow-500/60">${u.avg}%</span>
+                    </span>
+                `).join('');
+            } else {
+                unEl.classList.add('hidden');
+            }
+        }
+
         async function loadStudentDashboard(courseId) {
             if (!courseId) { document.getElementById('dashboard-content').classList.add('hidden'); document.getElementById('dashboard-disclaimer').classList.add('hidden'); return; }
             dashboardCourseId = courseId;

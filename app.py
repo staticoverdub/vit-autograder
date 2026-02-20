@@ -2394,6 +2394,161 @@ def submit_grades():
     })
 
 
+def classify_students(students, attendance_assignment_id, submissions_by_user, assignments_by_id,
+                       min_attendance_days=3, min_assignments=6):
+    """Classify students into live, async, inactive.
+
+    - Live: attendance score >= min_attendance_days (3+ days present)
+    - Async: not live, but has min_assignments+ graded assignments
+    - Inactive: everyone else (excluded)
+
+    Returns (live, async_, inactive) where each entry is
+    {"id": int, "name": str, "avg": float}.
+    """
+    live = []
+    async_ = []
+    inactive = []
+
+    for student in students:
+        uid = student.get("id")
+        name = student.get("name", "Unknown")
+        subs = submissions_by_user.get(uid, [])
+
+        attendance_score = 0
+        graded_count = 0
+
+        for sub in subs:
+            if attendance_assignment_id and sub.get("assignment_id") == attendance_assignment_id:
+                attendance_score = sub.get("score") or 0
+            if sub.get("assignment_id") != attendance_assignment_id and sub.get("score") is not None:
+                aid = sub.get("assignment_id")
+                pp = (assignments_by_id.get(aid, {}).get("points_possible") or 0)
+                if pp > 0:
+                    graded_count += 1
+
+        # Compute average grade (exclude attendance from avg calc)
+        total_score = 0.0
+        total_possible = 0.0
+        for sub in subs:
+            aid = sub.get("assignment_id")
+            if aid == attendance_assignment_id:
+                continue
+            assignment = assignments_by_id.get(aid, {})
+            points_possible = assignment.get("points_possible") or 0
+            score = sub.get("score")
+            if score is not None and points_possible > 0:
+                total_score += score
+                total_possible += points_possible
+        avg = (total_score / total_possible * 100) if total_possible > 0 else 0.0
+
+        entry = {"id": uid, "name": name, "avg": avg}
+
+        if attendance_score >= min_attendance_days:
+            live.append(entry)
+        elif graded_count >= min_assignments:
+            async_.append(entry)
+        else:
+            inactive.append(entry)
+
+    return live, async_, inactive
+
+
+def snake_draft(students, target_size=4):
+    """Distribute students into balanced groups via snake draft."""
+    if len(students) < 4:
+        return [students] if students else []
+
+    n_groups = len(students) // target_size
+    if n_groups == 0:
+        return [students]
+
+    while n_groups > 1 and (len(students) % n_groups) != 0:
+        remainder = len(students) - (n_groups * target_size)
+        if remainder < 0:
+            n_groups -= 1
+            continue
+        if remainder <= n_groups:
+            break
+        n_groups -= 1
+
+    ranked = sorted(students, key=lambda s: s["avg"], reverse=True)
+
+    groups = [[] for _ in range(n_groups)]
+    forward = True
+    idx = 0
+    for student in ranked:
+        groups[idx].append(student)
+        if forward:
+            if idx == n_groups - 1:
+                forward = False
+            else:
+                idx += 1
+        else:
+            if idx == 0:
+                forward = True
+            else:
+                idx -= 1
+
+    return groups
+
+
+@app.route('/api/courses/<course_id>/groups', methods=['POST'])
+def generate_groups(course_id):
+    """Generate skill-balanced student groups using snake draft."""
+    try:
+        # Fetch students
+        url = f"{CANVAS_URL}/api/v1/courses/{course_id}/users"
+        params = {"enrollment_type[]": "student", "per_page": 100}
+        response = requests.get(url, headers=get_headers(), params=params)
+        if response.status_code != 200:
+            return jsonify({"error": "Failed to fetch students"}), 400
+        students = response.json()
+
+        # Fetch assignments
+        assignments_url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments"
+        assignments_response = requests.get(assignments_url, headers=get_headers(), params={"per_page": 100, "order_by": "due_at"})
+        all_assignments = assignments_response.json() if assignments_response.status_code == 200 else []
+        assignments_by_id = {a['id']: a for a in all_assignments}
+
+        # Auto-detect attendance assignment
+        attendance_assignment_id = None
+        for a in all_assignments:
+            if "roll call attendance" in a.get("name", "").lower():
+                attendance_assignment_id = a["id"]
+                break
+
+        # Bulk-fetch all submissions
+        bulk_submissions = fetch_all_submissions_bulk(course_id)
+
+        # Classify and draft
+        live, async_, inactive = classify_students(
+            students, attendance_assignment_id, bulk_submissions, assignments_by_id
+        )
+        live_groups = snake_draft(live)
+        async_groups = snake_draft(async_)
+
+        def format_group(group):
+            avg = sum(s["avg"] for s in group) / len(group) if group else 0
+            return {
+                "members": [{"name": s["name"], "avg": round(s["avg"], 1)} for s in sorted(group, key=lambda x: x["avg"], reverse=True)],
+                "avg": round(avg, 1)
+            }
+
+        return jsonify({
+            "live_count": len(live),
+            "async_count": len(async_),
+            "inactive_count": len(inactive),
+            "live_groups": [format_group(g) for g in live_groups],
+            "async_groups": [format_group(g) for g in async_groups],
+            "inactive_students": [{"name": s["name"], "avg": round(s["avg"], 1)} for s in sorted(inactive, key=lambda x: x["name"])],
+        })
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
 if __name__ == '__main__':
     app.run(
         host=os.environ.get('HOST', '127.0.0.1'),
