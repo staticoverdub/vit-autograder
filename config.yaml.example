@@ -53,7 +53,7 @@ grading:
   # Assignments matching these patterns get auto check-off grading (full credit if submitted)
   checkoff_patterns:
     - linkedin
-    - opligon
+    - oplign
     - profile
     - setup
     - account

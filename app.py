@@ -2065,6 +2065,86 @@ def download_canvas_submissions(course_id, assignment_id):
         return jsonify({"error": str(e)}), 500
 
 
+@app.route('/api/courses/<course_id>/assignments/<assignment_id>/quick-checkoff', methods=['POST'])
+def quick_checkoff_grade(course_id, assignment_id):
+    """One-click: fetch ungraded submissions, auto-grade checkoff, submit to Canvas"""
+    # 1. Get assignment info for points_possible
+    assign_url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments/{assignment_id}"
+    try:
+        assign_res = requests.get(assign_url, headers=get_headers())
+        if assign_res.status_code != 200:
+            return jsonify({"error": f"Failed to fetch assignment: {assign_res.status_code}"}), 400
+        assign_data = assign_res.json()
+        points_possible = assign_data.get('points_possible', get_default_points())
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    # 2. Fetch all submissions
+    subs_url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"
+    params = {"per_page": 100, "include[]": ["user"]}
+    try:
+        subs_res = requests.get(subs_url, headers=get_headers(), params=params)
+        if subs_res.status_code != 200:
+            return jsonify({"error": f"Failed to fetch submissions: {subs_res.status_code}"}), 400
+        all_subs = subs_res.json()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    # 3. Filter to ungraded submissions that have something submitted
+    results = []
+    skipped_graded = 0
+    skipped_no_submission = 0
+
+    for sub in all_subs:
+        user = sub.get('user', {})
+        user_id = sub.get('user_id')
+        student_name = user.get('name', 'Unknown')
+        first_name = student_name.split()[0] if student_name else 'Student'
+
+        # Skip already graded
+        if sub.get('grade') is not None or sub.get('score') is not None:
+            skipped_graded += 1
+            continue
+
+        # Check if they submitted anything (any file type, URL, text body)
+        has_submission = (
+            sub.get('workflow_state') not in ('unsubmitted',) and (
+                sub.get('attachments') or
+                sub.get('body') or
+                sub.get('url') or
+                sub.get('submitted_at') is not None
+            )
+        )
+
+        if not has_submission:
+            skipped_no_submission += 1
+            continue
+
+        # 4. Auto-grade with full points
+        comment = f"{first_name}, great job completing this requirement! ✅"
+        success, response = submit_grade_to_canvas(
+            course_id, assignment_id, user_id,
+            points_possible, comment
+        )
+
+        results.append({
+            "student": student_name,
+            "user_id": user_id,
+            "grade": points_possible,
+            "success": success,
+            "error": None if success else response
+        })
+
+    succeeded = sum(1 for r in results if r['success'])
+    return jsonify({
+        "results": results,
+        "total_graded": succeeded,
+        "total_attempted": len(results),
+        "skipped_graded": skipped_graded,
+        "skipped_no_submission": skipped_no_submission
+    })
+
+
 @app.route('/api/courses/<course_id>/assignments/<assignment_id>/submissions/<user_id>/excuse', methods=['POST'])
 def excuse_submission(course_id, assignment_id, user_id):
     """Mark a submission as excused in Canvas (won't affect grade calculations)"""

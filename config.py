@@ -41,7 +41,7 @@ DEFAULTS = {
         ],
         "default_inputs": "5\ntest\nyes\n100\n",
         "model": "claude-sonnet-4-20250514",
-        "checkoff_patterns": ["linkedin", "opligon", "profile", "setup", "account"],
+        "checkoff_patterns": ["linkedin", "oplign", "profile", "setup", "account"],
         "final_project_patterns": ["w4p1", "w4p2", "final", "project", "capstone"]
     },
     "messages": {
