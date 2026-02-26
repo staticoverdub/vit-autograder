@@ -825,7 +825,7 @@
                 if (courses.length === 0) { list.innerHTML = '<p class="text-gray-500 text-center py-4">No courses found</p>'; return; }
                 
                 // Show courses immediately
-                list.innerHTML = courses.map(c => `<button onclick="selectCourse(${c.id}, '${escapeHtml(c.name).replace(/'/g, "&#39;")}')" class="w-full text-left p-3 rounded-xl hover:bg-white/5 transition flex items-center gap-3 group" id="course-btn-${c.id}"><span class="text-xl">📘</span><span class="text-sm text-gray-300 group-hover:text-white truncate flex-1">${escapeHtml(c.name)}</span><span class="text-xs text-gray-500" id="course-count-${c.id}">...</span></button>`).join('');
+                list.innerHTML = courses.map(c => `<button onclick="selectCourse(${c.id}, '${escapeHtml(c.name).replace(/'/g, "&#39;")}')" class="w-full text-left p-3 rounded-xl hover:bg-white/5 transition flex items-center gap-3 group" id="course-btn-${c.id}">${c.image_download_url ? `<img src="${escapeHtml(c.image_download_url)}" class="w-8 h-8 rounded-lg object-cover flex-shrink-0">` : '<span class="text-xl">📘</span>'}<span class="text-sm text-gray-300 group-hover:text-white truncate flex-1">${escapeHtml(c.name)}</span><span class="text-xs text-gray-500" id="course-count-${c.id}">...</span></button>`).join('');
                 
                 // Fetch grading counts for each course in background
                 for (const c of courses) {

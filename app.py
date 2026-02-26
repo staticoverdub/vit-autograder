@@ -155,7 +155,7 @@ def get_courses():
         "enrollment_type": "teacher",
         "enrollment_state": "active",
         "per_page": 50,
-        "include[]": ["total_students"]
+        "include[]": ["total_students", "course_image"]
     }
 
     try:
