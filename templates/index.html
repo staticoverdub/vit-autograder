@@ -115,7 +115,7 @@
         <aside class="w-72 glass border-r border-white/5 flex flex-col">
             <div class="p-6 border-b border-white/5">
                 <div class="flex items-center gap-3">
-                    <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-xl shadow-lg" title="↑↑↓↓←→←→BA">📝</div>
+                    <div id="org-logo" class="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-xl shadow-lg overflow-hidden" title="↑↑↓↓←→←→BA">📝</div>
                     <div>
                         <h1 class="text-lg font-bold text-white sidebar-title">AutoGrader</h1>
                         <p class="text-xs text-gray-500">{{ org_tagline or 'AI-Powered Grading' }}</p>
@@ -689,6 +689,19 @@
                     <label class="block text-sm font-medium mb-2 text-gray-300">Anthropic API Key</label>
                     <div id="settings-anthropic-key-status" class="text-sm text-gray-400 p-4 bg-black/30 border border-white/10 rounded-xl"></div>
                 </div>
+                <div>
+                    <label class="block text-sm font-medium mb-2 text-gray-300">Organization Icon</label>
+                    <div class="flex items-center gap-4">
+                        <div id="settings-logo-preview" class="w-12 h-12 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-xl shadow-lg overflow-hidden flex-shrink-0">📝</div>
+                        <div class="flex-1 flex flex-col gap-2">
+                            <label class="btn-primary text-white px-4 py-2 rounded-xl text-sm font-medium text-center cursor-pointer">
+                                Upload Icon
+                                <input type="file" accept="image/*" class="hidden" onchange="uploadOrgLogo(this.files[0])">
+                            </label>
+                            <button onclick="removeOrgLogo()" id="settings-logo-remove" class="hidden px-4 py-2 rounded-xl border border-white/10 hover:bg-white/5 text-sm text-gray-400">Remove</button>
+                        </div>
+                    </div>
+                </div>
                 <p class="text-xs text-gray-500 mt-2">Credentials are configured via .env file and config.yaml</p>
             </div>
             <div class="flex gap-3 mt-8">
@@ -814,8 +827,54 @@
                 document.getElementById('settings-canvas-token-status').textContent = cfg.has_token ? 'Configured' : 'Not set — add CANVAS_TOKEN to .env';
                 document.getElementById('settings-anthropic-key-status').textContent = cfg.has_anthropic ? 'Configured' : 'Not set — add ANTHROPIC_API_KEY to .env';
             } catch(e) {}
+            // Load logo preview in settings
+            try {
+                const logoRes = await fetch('/api/org-logo');
+                const logoData = await logoRes.json();
+                const preview = document.getElementById('settings-logo-preview');
+                const removeBtn = document.getElementById('settings-logo-remove');
+                if (logoData.logo_url) {
+                    preview.innerHTML = `<img src="${logoData.logo_url}" class="w-full h-full object-contain p-1">`;
+                    removeBtn.classList.toggle('hidden', !logoData.logo_url.includes('/file'));
+                } else {
+                    preview.innerHTML = '📝';
+                    removeBtn.classList.add('hidden');
+                }
+            } catch(e) {}
         }
-        
+
+        async function uploadOrgLogo(file) {
+            if (!file) return;
+            const formData = new FormData();
+            formData.append('file', file);
+            try {
+                const res = await fetch('/api/org-logo/upload', { method: 'POST', body: formData });
+                const data = await res.json();
+                if (data.error) { showToast('Error: ' + data.error, 'error'); return; }
+                // Update sidebar logo
+                document.getElementById('org-logo').innerHTML = `<img src="${data.logo_url}" class="w-full h-full object-contain p-1">`;
+                // Update settings preview
+                document.getElementById('settings-logo-preview').innerHTML = `<img src="${data.logo_url}" class="w-full h-full object-contain p-1">`;
+                document.getElementById('settings-logo-remove').classList.remove('hidden');
+                showToast('Logo updated!', 'success');
+            } catch(e) { showToast('Error: ' + e.message, 'error'); }
+        }
+
+        async function removeOrgLogo() {
+            if (!confirm('Remove custom logo?')) return;
+            try {
+                await fetch('/api/org-logo', { method: 'DELETE' });
+                // Re-fetch to see if Canvas has a fallback
+                const res = await fetch('/api/org-logo');
+                const data = await res.json();
+                const fallback = data.logo_url ? `<img src="${data.logo_url}" class="w-full h-full object-contain p-1">` : '📝';
+                document.getElementById('org-logo').innerHTML = fallback;
+                document.getElementById('settings-logo-preview').innerHTML = fallback;
+                document.getElementById('settings-logo-remove').classList.add('hidden');
+                showToast('Logo removed', 'info');
+            } catch(e) { showToast('Error: ' + e.message, 'error'); }
+        }
+
         // Canvas Integration
         async function loadCourses() {
             try {
@@ -1816,6 +1875,51 @@
             // Check Kavinsky mode
             checkKavinskyMode();
             showSection('browse');
+            // Load org logo from Canvas
+            fetch('/api/org-logo').then(r => r.json()).then(d => {
+                if (d.logo_url) {
+                    const el = document.getElementById('org-logo');
+                    const img = new Image();
+                    img.crossOrigin = 'anonymous';
+                    img.onload = () => {
+                        // Extract dominant color from the image
+                        try {
+                            const c = document.createElement('canvas');
+                            const ctx = c.getContext('2d');
+                            c.width = 32; c.height = 32;
+                            ctx.drawImage(img, 0, 0, 32, 32);
+                            const data = ctx.getImageData(0, 0, 32, 32).data;
+                            // Bucket colors and find the most common non-white/non-black one
+                            const buckets = {};
+                            for (let i = 0; i < data.length; i += 4) {
+                                const r = data[i], g = data[i+1], b = data[i+2], a = data[i+3];
+                                if (a < 128) continue; // skip transparent
+                                const lum = 0.299*r + 0.587*g + 0.114*b;
+                                if (lum > 240 || lum < 15) continue; // skip near-white/black
+                                // Quantize to reduce noise
+                                const qr = Math.round(r/32)*32, qg = Math.round(g/32)*32, qb = Math.round(b/32)*32;
+                                const key = `${qr},${qg},${qb}`;
+                                buckets[key] = (buckets[key] || 0) + 1;
+                            }
+                            let best = null, bestCount = 0;
+                            for (const [key, count] of Object.entries(buckets)) {
+                                if (count > bestCount) { best = key; bestCount = count; }
+                            }
+                            if (best) {
+                                const [cr, cg, cb] = best.split(',').map(Number);
+                                el.style.background = `rgb(${cr},${cg},${cb})`;
+                            }
+                        } catch(e) {}
+                        img.className = 'w-full h-full object-contain p-1';
+                        el.innerHTML = '';
+                        el.appendChild(img);
+                    };
+                    img.onerror = () => {
+                        el.innerHTML = `<img src="${d.logo_url}" class="w-full h-full object-contain p-1">`;
+                    };
+                    img.src = d.logo_url;
+                }
+            }).catch(() => {});
             // Preload dashboard data in background
             preloadDashboardData();
         });

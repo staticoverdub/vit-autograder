@@ -467,6 +467,104 @@ def ensure_data_dir():
     """Ensure data directory exists"""
     CELEBRATED_FILE.parent.mkdir(parents=True, exist_ok=True)
 
+
+_canvas_logo_url_cache = {"url": None}
+
+
+@app.route('/api/org-logo')
+def get_org_logo():
+    """Return org logo: uploaded file first, then Canvas brand, then null"""
+    for ext in ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'):
+        path = _data_dir / f"org_logo.{ext}"
+        if path.exists():
+            return jsonify({"logo_url": "/api/org-logo/file"})
+    # Check Canvas brand variables for org logo
+    logo_url = _resolve_canvas_logo()
+    if logo_url:
+        return jsonify({"logo_url": "/api/org-logo/file"})
+    return jsonify({"logo_url": None})
+
+
+def _resolve_canvas_logo():
+    """Fetch the org logo URL from Canvas brand variables (cached)."""
+    if _canvas_logo_url_cache["url"]:
+        return _canvas_logo_url_cache["url"]
+    try:
+        url = f"{CANVAS_URL}/api/v1/brand_variables"
+        response = requests.get(url, headers=get_headers(), allow_redirects=False)
+        if response.status_code == 302:
+            json_url = response.headers.get('Location')
+            if json_url:
+                brand_response = requests.get(json_url)
+                if brand_response.status_code == 200:
+                    logo = brand_response.json().get('ic-brand-header-image')
+                    if logo:
+                        _canvas_logo_url_cache["url"] = logo
+                        return logo
+        elif response.status_code == 200:
+            logo = response.json().get('ic-brand-header-image')
+            if logo:
+                _canvas_logo_url_cache["url"] = logo
+                return logo
+    except Exception:
+        pass
+    return None
+
+
+@app.route('/api/org-logo/file')
+def serve_org_logo():
+    """Serve org logo — uploaded file first, else proxy from Canvas"""
+    from flask import send_file, Response
+    mime_map = {'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+                'gif': 'image/gif', 'svg': 'image/svg+xml', 'webp': 'image/webp'}
+    for ext, mime in mime_map.items():
+        path = _data_dir / f"org_logo.{ext}"
+        if path.exists():
+            return send_file(path, mimetype=mime)
+    # Proxy the Canvas brand logo (avoids CORS issues for canvas pixel access)
+    logo_url = _resolve_canvas_logo()
+    if logo_url:
+        try:
+            img_resp = requests.get(logo_url, timeout=10)
+            if img_resp.status_code == 200:
+                content_type = img_resp.headers.get('Content-Type', 'image/png')
+                return Response(img_resp.content, mimetype=content_type)
+        except Exception:
+            pass
+    return '', 404
+
+
+@app.route('/api/org-logo/upload', methods=['POST'])
+def upload_org_logo():
+    """Upload a custom org logo"""
+    if 'file' not in request.files:
+        return jsonify({"error": "No file provided"}), 400
+    file = request.files['file']
+    if not file.filename:
+        return jsonify({"error": "No file selected"}), 400
+    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+    if ext not in ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'):
+        return jsonify({"error": "Unsupported format. Use PNG, JPG, GIF, SVG, or WebP."}), 400
+    ensure_data_dir()
+    for old_ext in ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'):
+        old = _data_dir / f"org_logo.{old_ext}"
+        if old.exists():
+            old.unlink()
+    path = _data_dir / f"org_logo.{ext}"
+    file.save(path)
+    return jsonify({"success": True, "logo_url": "/api/org-logo/file"})
+
+
+@app.route('/api/org-logo', methods=['DELETE'])
+def delete_org_logo():
+    """Remove uploaded org logo (reverts to Canvas brand or default)"""
+    for ext in ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'):
+        path = _data_dir / f"org_logo.{ext}"
+        if path.exists():
+            path.unlink()
+    return jsonify({"success": True})
+
+
 def get_celebrated_students():
     """Load list of students who already received celebration messages"""
     ensure_data_dir()
