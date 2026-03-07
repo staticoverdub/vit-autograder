@@ -967,7 +967,7 @@ def student_dashboard(course_id):
 
             # Calculate stats
             graded_assignments = [g for g in grades if g.get('graded') and g.get('score') is not None]
-            missing_assignments = [g.get('assignment_name', 'Unknown') for g in grades if not g.get('graded') or g.get('score') is None]
+            missing_assignments = [{"name": g.get('assignment_name', 'Unknown'), "assignment_id": g.get('assignment_id'), "points_possible": g.get('points_possible', 10)} for g in grades if not g.get('graded') or g.get('score') is None]
 
             # Calculate average
             if graded_assignments:
@@ -1342,7 +1342,7 @@ def send_reminder(course_id, user_id):
         print(f"Course: {course_name}", flush=True)
 
         # Generate reminder message from template
-        missing_list = "\n".join([f"  • {a}" for a in missing_assignments])
+        missing_list = "\n".join([f"  • {a['name'] if isinstance(a, dict) else a}" for a in missing_assignments])
 
         message = render_reminder_message(
             first_name=first_name,
@@ -1375,6 +1375,50 @@ def send_reminder(course_id, user_id):
         print(f"Exception in send_reminder: {e}", flush=True)
         traceback.print_exc()
         sys.stdout.flush()
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+
+
+@app.route('/api/courses/<course_id>/students/<user_id>/mark-complete', methods=['POST'])
+def mark_student_complete(course_id, user_id):
+    """Auto-grade missing assignments at 70% to mark a student complete"""
+    try:
+        data = request.json or {}
+        missing = data.get('missing', [])
+
+        if not missing:
+            return jsonify({"error": "No missing assignments provided"}), 400
+
+        # Get student info for comment
+        user_url = f"{CANVAS_URL}/api/v1/users/{user_id}/profile"
+        user_response = requests.get(user_url, headers=get_headers())
+        if user_response.status_code != 200:
+            return jsonify({"error": "Failed to fetch student info"}), 400
+        student = user_response.json()
+        first_name = student.get('name', 'Student').split()[0]
+
+        results = []
+        for a in missing:
+            assignment_id = a.get('assignment_id')
+            assignment_name = a.get('name', 'Unknown')
+            points_possible = a.get('points_possible', 10)
+            grade = round(points_possible * 0.7)
+            comment = f"{first_name}, credit awarded for course completion."
+
+            success, response = submit_grade_to_canvas(course_id, assignment_id, user_id, grade, comment)
+            results.append({
+                "assignment": assignment_name,
+                "grade": grade,
+                "success": success
+            })
+
+        invalidate_dashboard_cache(course_id)
+
+        return jsonify({
+            "success": True,
+            "total_graded": len(results),
+            "results": results
+        })
+    except Exception as e:
         return jsonify({"error": f"Server error: {str(e)}"}), 500
 
 
@@ -2073,80 +2117,87 @@ def grade_smart():
         })
 
 
-@app.route('/api/courses/<course_id>/assignments/<assignment_id>/download-submissions')
-def download_canvas_submissions(course_id, assignment_id):
-    """Download all UNGRADED submissions from Canvas and extract them"""
-    global current_session
-
-    # Get submissions with attachments
+def _fetch_ungraded_py_submissions(course_id, assignment_id):
+    """Fetch ungraded .py submissions from Canvas without modifying current_session.
+    Returns (submissions, skipped_graded, skipped_no_submission) or raises Exception."""
     url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"
     params = {
         "per_page": 100,
         "include[]": ["user", "submission_comments"]
     }
 
+    response = requests.get(url, headers=get_headers(), params=params)
+    if response.status_code != 200:
+        raise Exception(f"Failed to fetch submissions: {response.status_code}")
+
+    submissions_data = response.json()
+
+    submissions = []
+    skipped_graded = 0
+    skipped_no_submission = 0
+
+    for sub in submissions_data:
+        user = sub.get('user', {})
+        user_id = sub.get('user_id')
+        attachments = sub.get('attachments', [])
+
+        # Skip if already graded
+        if sub.get('grade') is not None or sub.get('score') is not None:
+            skipped_graded += 1
+            continue
+
+        # Skip if no submission
+        if sub.get('workflow_state') == 'unsubmitted' or not attachments:
+            skipped_no_submission += 1
+            continue
+
+        # Get user profile for email
+        email = None
+        login_id = user.get('login_id', '')
+        try:
+            profile_url = f"{CANVAS_URL}/api/v1/users/{user_id}/profile"
+            profile_res = requests.get(profile_url, headers=get_headers())
+            if profile_res.status_code == 200:
+                profile = profile_res.json()
+                email = profile.get('primary_email', profile.get('login_id', ''))
+                login_id = profile.get('login_id', login_id)
+        except Exception:
+            pass
+
+        # Download .py attachments
+        for att in attachments:
+            filename = att.get('filename', '')
+            if filename.endswith('.py'):
+                file_url = att.get('url')
+                if file_url:
+                    try:
+                        file_response = requests.get(file_url, headers=get_headers(), allow_redirects=True)
+                        if file_response.status_code == 200:
+                            code = file_response.text
+
+                            submissions.append({
+                                "filename": filename,
+                                "student_name": user.get('name', 'Unknown'),
+                                "user_id": user_id,
+                                "login_id": login_id,
+                                "email": email,
+                                "code": code,
+                                "run_result": None,
+                                "grade_info": None
+                            })
+                    except Exception as e:
+                        print(f"Error downloading {filename}: {e}")
+
+    return submissions, skipped_graded, skipped_no_submission
+
+
+@app.route('/api/courses/<course_id>/assignments/<assignment_id>/download-submissions')
+def download_canvas_submissions(course_id, assignment_id):
+    """Download all UNGRADED submissions from Canvas and extract them"""
+    global current_session
+
     try:
-        response = requests.get(url, headers=get_headers(), params=params)
-        if response.status_code != 200:
-            return jsonify({"error": f"Failed to fetch submissions: {response.status_code}"}), 400
-
-        submissions_data = response.json()
-
-        submissions = []
-        skipped_graded = 0
-        skipped_no_submission = 0
-
-        for sub in submissions_data:
-            user = sub.get('user', {})
-            user_id = sub.get('user_id')
-            attachments = sub.get('attachments', [])
-
-            # Skip if already graded
-            if sub.get('grade') is not None or sub.get('score') is not None:
-                skipped_graded += 1
-                continue
-
-            # Skip if no submission
-            if sub.get('workflow_state') == 'unsubmitted' or not attachments:
-                skipped_no_submission += 1
-                continue
-
-            # Get user profile for email
-            email = None
-            login_id = user.get('login_id', '')
-            try:
-                profile_url = f"{CANVAS_URL}/api/v1/users/{user_id}/profile"
-                profile_res = requests.get(profile_url, headers=get_headers())
-                if profile_res.status_code == 200:
-                    profile = profile_res.json()
-                    email = profile.get('primary_email', profile.get('login_id', ''))
-                    login_id = profile.get('login_id', login_id)
-            except Exception:
-                pass
-
-            # Download .py attachments
-            for att in attachments:
-                filename = att.get('filename', '')
-                if filename.endswith('.py'):
-                    file_url = att.get('url')
-                    if file_url:
-                        try:
-                            file_response = requests.get(file_url, headers=get_headers(), allow_redirects=True)
-                            if file_response.status_code == 200:
-                                code = file_response.text
-
-                                submissions.append({
-                                    "filename": filename,
-                                    "student_name": user.get('name', 'Unknown'),
-                                    "user_id": user_id,
-                                    "login_id": login_id,
-                                    "email": email,
-                                    "code": code,
-                                    "run_result": None,
-                                    "grade_info": None
-                                })
-                        except Exception as e:
-                            print(f"Error downloading {filename}: {e}")
+        submissions, skipped_graded, skipped_no_submission = _fetch_ungraded_py_submissions(course_id, assignment_id)
 
         current_session['submissions'] = submissions
         current_session['course'] = course_id
@@ -2240,6 +2291,186 @@ def quick_checkoff_grade(course_id, assignment_id):
         "total_attempted": len(results),
         "skipped_graded": skipped_graded,
         "skipped_no_submission": skipped_no_submission
+    })
+
+
+@app.route('/api/courses/<course_id>/assignments/<assignment_id>/auto-grade-submit', methods=['POST'])
+def auto_grade_and_submit(course_id, assignment_id):
+    """Auto-grade a single assignment (any type) and submit all grades to Canvas.
+    Does NOT modify current_session so the Review tab is preserved."""
+    # 1. Get assignment info
+    assign_url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments/{assignment_id}"
+    try:
+        assign_res = requests.get(assign_url, headers=get_headers())
+        if assign_res.status_code != 200:
+            return jsonify({"error": f"Failed to fetch assignment: {assign_res.status_code}"}), 400
+        assign_data = assign_res.json()
+        assignment_name = assign_data.get('name', '')
+        points_possible = assign_data.get('points_possible', get_default_points())
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    assignment_type = detect_assignment_type(assignment_name)
+
+    # ── CHECKOFF: mirrors quick-checkoff logic ──
+    if assignment_type == 'checkoff':
+        subs_url = f"{CANVAS_URL}/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"
+        params = {"per_page": 100, "include[]": ["user"]}
+        try:
+            subs_res = requests.get(subs_url, headers=get_headers(), params=params)
+            if subs_res.status_code != 200:
+                return jsonify({"error": f"Failed to fetch submissions: {subs_res.status_code}"}), 400
+            all_subs = subs_res.json()
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+        results = []
+        skipped_graded = 0
+        skipped_no_submission = 0
+
+        for sub in all_subs:
+            user = sub.get('user', {})
+            user_id = sub.get('user_id')
+            student_name = user.get('name', 'Unknown')
+            first_name = student_name.split()[0] if student_name else 'Student'
+
+            if sub.get('grade') is not None or sub.get('score') is not None:
+                skipped_graded += 1
+                continue
+
+            has_submission = (
+                sub.get('workflow_state') not in ('unsubmitted',) and (
+                    sub.get('attachments') or sub.get('body') or
+                    sub.get('url') or sub.get('submitted_at') is not None
+                )
+            )
+            if not has_submission:
+                skipped_no_submission += 1
+                continue
+
+            comment = f"{first_name}, great job completing this requirement! ✅"
+            success, response = submit_grade_to_canvas(
+                course_id, assignment_id, user_id, points_possible, comment
+            )
+            results.append({
+                "student": student_name, "user_id": user_id,
+                "grade": points_possible, "success": success,
+                "error": None if success else response
+            })
+
+        succeeded = sum(1 for r in results if r['success'])
+        return jsonify({
+            "assignment_name": assignment_name,
+            "assignment_type": assignment_type,
+            "total_graded": succeeded,
+            "total_attempted": len(results),
+            "skipped_graded": skipped_graded,
+            "skipped_no_submission": skipped_no_submission,
+            "results": results
+        })
+
+    # ── STANDARD / FINAL_PROJECT: download .py → run → AI grade → submit ──
+    if not ANTHROPIC_API_KEY:
+        return jsonify({"error": "Anthropic API key not configured"}), 400
+
+    try:
+        submissions, skipped_graded, skipped_no_submission = _fetch_ungraded_py_submissions(course_id, assignment_id)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    if not submissions:
+        return jsonify({
+            "assignment_name": assignment_name,
+            "assignment_type": assignment_type,
+            "total_graded": 0, "total_attempted": 0,
+            "skipped_graded": skipped_graded,
+            "skipped_no_submission": skipped_no_submission,
+            "results": []
+        })
+
+    client = Anthropic(api_key=ANTHROPIC_API_KEY)
+    rubric_text = ""
+    if assignment_type == 'final_project':
+        rubric_text = get_rubric_for_assignment(course_id, assignment_name)
+
+    results = []
+    for sub in submissions:
+        student_name = sub.get('student_name', 'Unknown')
+        first_name = student_name.split()[0] if student_name else 'Student'
+        filename = sub.get('filename', 'unknown.py')
+        code = sub.get('code', '')
+        user_id = sub.get('user_id')
+
+        # Run code
+        run_result = run_python_code(code) if code else {}
+
+        # Build submission text
+        submission_text = f"STUDENT: {student_name}\nFILE: {filename}\n{'='*60}\n{code}\n"
+        if run_result:
+            submission_text += f"\n--- OUTPUT ---\n{run_result.get('output', 'N/A')}\n"
+            if run_result.get('errors'):
+                submission_text += f"--- ERRORS ---\n{run_result['errors']}\n"
+
+        prompt = render_single_grading_prompt(
+            submission_text=submission_text,
+            student_name=student_name,
+            first_name=first_name,
+            filename=filename,
+            points_possible=int(points_possible),
+            assignment_type=assignment_type,
+            rubric_text=rubric_text
+        )
+
+        try:
+            message = client.messages.create(
+                model=get_grading_model(),
+                max_tokens=1024,
+                messages=[{"role": "user", "content": prompt}]
+            )
+            response_text = message.content[0].text
+
+            try:
+                grade_info = json.loads(response_text)
+            except json.JSONDecodeError:
+                json_match = re.search(r'\{[\s\S]*\}', response_text)
+                if json_match:
+                    grade_info = json.loads(json_match.group())
+                else:
+                    results.append({
+                        "student": student_name, "user_id": user_id,
+                        "grade": None, "success": False,
+                        "error": "Failed to parse AI response"
+                    })
+                    continue
+
+            grade_val = grade_info.get('grade', points_possible)
+            comment = grade_info.get('comment', f'{first_name}, good work!')
+
+            success, resp = submit_grade_to_canvas(
+                course_id, assignment_id, user_id, grade_val, comment
+            )
+            results.append({
+                "student": student_name, "user_id": user_id,
+                "grade": grade_val, "success": success,
+                "error": None if success else resp
+            })
+
+        except Exception as e:
+            results.append({
+                "student": student_name, "user_id": user_id,
+                "grade": None, "success": False,
+                "error": str(e)
+            })
+
+    succeeded = sum(1 for r in results if r['success'])
+    return jsonify({
+        "assignment_name": assignment_name,
+        "assignment_type": assignment_type,
+        "total_graded": succeeded,
+        "total_attempted": len(results),
+        "skipped_graded": skipped_graded,
+        "skipped_no_submission": skipped_no_submission,
+        "results": results
     })
 
 

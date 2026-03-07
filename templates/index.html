@@ -930,6 +930,7 @@
                 let html = '';
                 if (totalNeedsGrading > 0) {
                     html += `<div class="mb-3 p-3 bg-yellow-500/10 border border-yellow-500/20 rounded-xl text-sm"><span class="text-yellow-400 font-semibold">${totalNeedsGrading}</span> <span class="text-yellow-400/70">submissions need grading</span></div>`;
+                    html += `<button onclick="gradeAllCourseAssignments()" class="w-full mb-3 btn-accent px-4 py-3 rounded-xl font-semibold text-sm flex items-center justify-center gap-2">⚡ GRADE ALL WITH AI</button>`;
                 }
                 
                 html += assignments.map(a => {
@@ -1035,6 +1036,33 @@
                     }).join('')}</tbody></table><div class="mt-3 pt-3 border-t border-white/5 text-xs text-gray-500">${canvasStudents.filter(s=>s.graded).length} graded · ${canvasStudents.filter(s=>s.has_submission&&!s.graded).length} needs grading</div>`;
                 } catch(e) {}
             } catch(e) { hideLoading(); showToast('Error: ' + e.message, 'error'); }
+        }
+
+        async function gradeAllCourseAssignments() {
+            if (!selectedCourse) { showToast('Select a course first', 'warning'); return; }
+            const pending = currentAssignments.filter(a => (a.needs_grading_count || 0) > 0);
+            if (pending.length === 0) { showToast('No assignments need grading', 'info'); return; }
+
+            const listing = pending.map(a => `  • ${a.name} (${a.needs_grading_count} pending)`).join('\n');
+            if (!confirm(`Grade ALL ${pending.length} assignments with AI?\n\n${listing}\n\nGrades will be posted to Canvas immediately.`)) return;
+
+            let totalGraded = 0, totalFailed = 0;
+            for (let i = 0; i < pending.length; i++) {
+                const a = pending[i];
+                showLoading(`Assignment ${i + 1}/${pending.length}: ${a.name}...`);
+                try {
+                    const res = await fetch(`/api/courses/${selectedCourse.id}/assignments/${a.id}/auto-grade-submit`, { method: 'POST' });
+                    const data = await res.json();
+                    if (data.error) { totalFailed++; continue; }
+                    totalGraded += data.total_graded || 0;
+                    totalFailed += (data.total_attempted || 0) - (data.total_graded || 0);
+                } catch(e) { totalFailed++; }
+            }
+            hideLoading();
+            if (totalGraded > 0) { createConfetti(); playSound('complete'); }
+            showToast(`⚡ Done! ${totalGraded} graded${totalFailed > 0 ? `, ${totalFailed} failed` : ''}`, totalGraded > 0 ? 'success' : 'warning');
+            // Refresh course view to update badges
+            selectCourse(selectedCourse.id, selectedCourse.name);
         }
 
         // File Upload
@@ -1583,8 +1611,9 @@
                 
                 const progressColor = progressPercent >= 100 ? 'green' : progressPercent >= 50 ? 'yellow' : 'red';
                 const progressBar = `<div class="w-24 h-2 bg-white/10 rounded-full overflow-hidden"><div class="h-full rounded-full" style="width:${progressPercent}%; background-color: ${progressColor === 'green' ? '#10b981' : progressColor === 'yellow' ? '#f59e0b' : '#ef4444'}"></div></div>`;
+                const missingNames = missing.map(m => typeof m === 'object' ? m.name : m);
                 const missingText = missing.length > 0 ? `<span class="text-yellow-400">${missing.length} missing</span>` : '<span class="text-green-400">✓ Complete</span>';
-                const missingTooltip = missing.length > 0 ? `title="${missing.join(', ').replace(/"/g, '&quot;')}"` : '';
+                const missingTooltip = missing.length > 0 ? `title="${missingNames.join(', ').replace(/"/g, '&quot;')}"` : '';
                 
                 let actions = '';
                 if (s.is_complete && !s.celebrated) {
@@ -1593,6 +1622,9 @@
                     actions = `<span class="text-gray-500 text-xs">✅ Celebrated</span>`;
                 } else if (!s.is_complete) {
                     actions = `<button onclick="remindStudent(${s.user_id})" class="px-3 py-1 bg-yellow-500/20 hover:bg-yellow-500/30 text-yellow-400 rounded-lg text-xs font-medium" ${s.reminded_recently ? 'disabled title="Already reminded recently"' : ''}>📧 Remind</button>`;
+                    if (missing.length > 0) {
+                        actions += ` <button onclick="markStudentComplete(${s.user_id})" class="px-3 py-1 bg-green-500/20 hover:bg-green-500/30 text-green-400 rounded-lg text-xs font-medium">✅ Mark Complete</button>`;
+                    }
                 }
                 
                 const gradeColor = avgGrade >= 9 ? '#10b981' : avgGrade >= 7 ? '#f59e0b' : '#9ca3af';
@@ -1641,17 +1673,43 @@
             } catch(e) { hideLoading(); showToast('Error: ' + e.message, 'error'); }
         }
         
+        async function markStudentComplete(userId) {
+            if (!dashboardCourseId) return;
+            const student = window.studentDataMap[userId];
+            const name = student?.name || 'Student';
+            const missing = student?.missing || [];
+            if (missing.length === 0) return;
+
+            const missingNames = missing.map(m => typeof m === 'object' ? m.name : m);
+            const confirmed = confirm(`Mark ${name} complete?\n\n${missing.length} missing assignment(s) will receive 7/10:\n• ${missingNames.join('\n• ')}`);
+            if (!confirmed) return;
+
+            showLoading(`Marking ${name} complete...`);
+            try {
+                const res = await fetch(`/api/courses/${dashboardCourseId}/students/${userId}/mark-complete`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ missing: missing })
+                });
+                const data = await res.json();
+                hideLoading();
+                if (data.success) { playSound('complete'); showToast(`✅ ${name} marked complete! ${data.total_graded} assignment(s) graded.`, 'success'); loadStudentDashboard(dashboardCourseId); }
+                else showToast('Error: ' + (data.error || 'Failed'), 'error');
+            } catch(e) { hideLoading(); showToast('Error: ' + e.message, 'error'); }
+        }
+
         async function remindStudent(userId) {
             if (!dashboardCourseId) return;
             const student = window.studentDataMap[userId];
             const name = student?.name || 'Student';
             const missing = student?.missing || [];
+            const missingNames = missing.map(m => typeof m === 'object' ? m.name : m);
             showLoading(`Sending reminder to ${name}...`);
             try {
-                const res = await fetch(`/api/courses/${dashboardCourseId}/send-reminder/${userId}`, { 
+                const res = await fetch(`/api/courses/${dashboardCourseId}/send-reminder/${userId}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ missing: missing })
+                    body: JSON.stringify({ missing: missingNames })
                 });
                 const data = await res.json();
                 hideLoading();
