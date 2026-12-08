@@ -514,7 +514,7 @@ def _resolve_canvas_logo():
 @app.route('/api/org-logo/file')
 def serve_org_logo():
     """Serve org logo — uploaded file first, else proxy from Canvas"""
-    from flask import send_file, Response
+    from flask import Response, send_file
     mime_map = {'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                 'gif': 'image/gif', 'svg': 'image/svg+xml', 'webp': 'image/webp'}
     for ext, mime in mime_map.items():
