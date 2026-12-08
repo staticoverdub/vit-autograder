@@ -2,12 +2,12 @@ services:
   autograder:
     build: .
     ports:
-      - "5001:5000"
+      # Only reachable from this computer, not the rest of the network
+      - "127.0.0.1:5001:5000"
     env_file:
       - .env
     volumes:
       - ./uploads:/app/uploads
       - ./data:/app/data
-      - ./.env:/app/.env:ro
       - ./config.yaml:/app/config.yaml:ro
       - ./prompts:/app/prompts:ro
